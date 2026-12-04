@@ -1,8 +1,14 @@
 """Explain module tests: fact building, prompt closure, caching. No network."""
 
+import dataclasses
 from datetime import UTC, datetime
 
-from outagewatch.explain import cache_key, explain_outage, facts_from_item
+from outagewatch.explain import (
+    MemoryDailyBudget,
+    cache_key,
+    explain_outage,
+    facts_from_item,
+)
 from watcher.types import Item
 
 
@@ -98,3 +104,22 @@ def test_em_dashes_stripped_from_output():
     assert "—" not in text
     assert "–" not in text
     assert "The power is out, a pole fire, since 9am." in text
+
+
+def test_over_the_daily_budget_serves_the_fallback_and_does_not_cache_it():
+    llm, cache, budget = FakeLlm(), MemoryCache(), MemoryDailyBudget(1)
+    explain_outage(_item(), llm, cache, budget=budget)
+    assert len(llm.calls) == 1
+    later = dataclasses.replace(_item(), updated_at=datetime(2026, 7, 9, 19, tzinfo=UTC))
+    assert cache_key(later) != cache_key(_item())
+    text = explain_outage(later, llm, cache, budget=budget)
+    assert len(llm.calls) == 1  # no second model call
+    assert text and cache.get(cache_key(later)) is None
+
+
+def test_a_cached_answer_does_not_use_the_budget():
+    llm, cache, budget = FakeLlm(), MemoryCache(), MemoryDailyBudget(1)
+    explain_outage(_item(), llm, cache, budget=budget)
+    explain_outage(_item(), llm, cache, budget=budget)
+    assert len(llm.calls) == 1 and budget._used == 1
+

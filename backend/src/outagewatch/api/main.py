@@ -14,6 +14,7 @@ import os
 import re
 import time
 import uuid
+import weakref
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -40,6 +41,9 @@ logger = logging.getLogger(__name__)
 # (uncapped Firestore writes); nobody legitimately adds 30 areas a minute.
 _SUBSCRIBE_LIMIT = RateLimiter(max_requests=30, window_seconds=60)
 _EXPLAIN_LIMIT = RateLimiter(max_requests=60, window_seconds=60)
+# Per-key locks for /explain; weak values, so a key's lock goes away once no
+# request holds it.
+_EXPLAIN_INFLIGHT: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _GEOCODE_LIMIT = RateLimiter(max_requests=240, window_seconds=60)
 _READ_LIMIT = RateLimiter(max_requests=120, window_seconds=60)
 _DELETE_LIMIT = RateLimiter(max_requests=30, window_seconds=60)
@@ -106,7 +110,11 @@ class Deps:
 
     def __init__(self):
         cfg = settings()
-        from outagewatch.explain import AnthropicClient, FirestoreExplainCache
+        from outagewatch.explain import (
+            AnthropicClient,
+            FirestoreDailyBudget,
+            FirestoreExplainCache,
+        )
         from outagewatch.feeds.pge import PgeFeed
         from outagewatch.push import FcmSender
         from outagewatch.store import (
@@ -124,6 +132,7 @@ class Deps:
         self.sender = FcmSender(cfg.project_id)
         self.llm = AnthropicClient(cfg.anthropic_model)
         self.explain_cache = FirestoreExplainCache(cfg.project_id)
+        self.explain_budget = FirestoreDailyBudget(cfg.project_id, cfg.explain_daily_cap)
 
         from outagewatch.geocode import Photon
 
@@ -403,12 +412,20 @@ async def explain_outage_endpoint(
     if cached is not None:
         return {"outage_id": outage_id, "explanation": cached}
     history = deps.eta_history.get(outage_id)
+    # One model call per cache key at a time: a burst of opens for the same
+    # outage waits for the first answer and then reads it from the cache.
+    key = cache_key(item)
+    lock = _EXPLAIN_INFLIGHT.get(key)
+    if lock is None:
+        lock = _EXPLAIN_INFLIGHT[key] = asyncio.Lock()
     try:
-        # The LLM SDK call is blocking; run it off the event loop, and never let
-        # an LLM error 500 the endpoint. Fall back to a plain factual summary.
-        text = await asyncio.to_thread(
-            explain_outage, item, deps.llm, deps.explain_cache, history
-        )
+        async with lock:
+            # The LLM SDK call is blocking; run it off the event loop, and never
+            # let an LLM error 500 the endpoint. Fall back to a plain summary.
+            text = await asyncio.to_thread(
+                explain_outage, item, deps.llm, deps.explain_cache, history,
+                getattr(deps, "explain_budget", None),
+            )
     except Exception:
         logger.exception("explain failed for %s, using fallback", outage_id)
         text = fallback_explanation(item, history)

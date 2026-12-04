@@ -95,6 +95,62 @@ class FirestoreExplainCache:
         )
 
 
+class DailyBudget(Protocol):
+    def take(self) -> bool: ...
+
+
+class MemoryDailyBudget:
+    """A per-process daily cap, for the dev server and tests."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._day = ""
+        self._used = 0
+
+    def take(self) -> bool:
+        day = datetime.now(UTC).date().isoformat()
+        if day != self._day:
+            self._day, self._used = day, 0
+        if self._used >= self.limit:
+            return False
+        self._used += 1
+        return True
+
+
+class FirestoreDailyBudget:
+    """Site-wide cap on model calls per UTC day, shared by every instance.
+
+    The per-IP limit alone doesn't bound spend: the cache key changes on every
+    outage update, so a handful of IPs walking the outage list can keep the
+    model busy all day. Past the cap the endpoint serves the plain fallback.
+    """
+
+    COLLECTION = "explain_budget"
+
+    def __init__(self, project_id: str, limit: int):
+        from google.cloud import firestore
+
+        self._firestore = firestore
+        self._db = firestore.Client(project=project_id)
+        self.limit = limit
+
+    def take(self) -> bool:
+        day = datetime.now(UTC).date().isoformat()
+        ref = self._db.collection(self.COLLECTION).document(day)
+        limit = self.limit
+
+        @self._firestore.transactional
+        def _take(tx) -> bool:
+            snap = ref.get(transaction=tx)
+            used = int((snap.to_dict() or {}).get("used", 0)) if snap.exists else 0
+            if used >= limit:
+                return False
+            tx.set(ref, {"used": used + 1, "updated_at": datetime.now(UTC).isoformat()})
+            return True
+
+        return _take(self._db.transaction())
+
+
 @dataclass(frozen=True)
 class ExplainFacts:
     """The complete, closed set of facts the model may restate."""
@@ -183,11 +239,16 @@ def explain_outage(
     llm: LlmClient,
     cache: ExplainCache,
     eta_history: list[dict[str, Any]] | None = None,
+    budget: DailyBudget | None = None,
 ) -> str:
     key = cache_key(item)
     cached = cache.get(key)
     if cached is not None:
         return cached
+    if budget is not None and not budget.take():
+        # Over the day's model budget: the plain summary, not cached, so the
+        # real explanation is written once the budget resets.
+        return fallback_explanation(item, eta_history)
     facts = facts_from_item(item, eta_history)
     text = _strip_dashes(llm.generate(SYSTEM_PROMPT, facts.to_prompt()).strip())
     cache.put(key, text)
