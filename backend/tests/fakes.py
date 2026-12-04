@@ -75,6 +75,9 @@ class FakeSender:
         self.sent.append(message)
         return True
 
+    async def validate(self, token: str) -> bool:
+        return token not in self.dead
+
 
 class FakeEtaHistory:
     def __init__(self):

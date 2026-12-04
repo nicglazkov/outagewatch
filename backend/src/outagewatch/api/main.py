@@ -52,6 +52,11 @@ _DELETE_LIMIT = RateLimiter(max_requests=30, window_seconds=60)
 # growth that would slow the poller (which loads every subscription each cycle).
 MAX_SUBS_PER_TOKEN = 25
 
+# New devices (a token's first subscription) across this instance per hour. Each
+# one costs an FCM dry-run, and real sign-ups are a handful a day; a flood of
+# fresh tokens stops here instead of filling Firestore.
+_NEW_DEVICE_LIMIT = RateLimiter(max_requests=120, window_seconds=3600)
+
 # /v1/slo runs a Firestore query per call; cache the computed summary briefly so
 # a flood of unauthenticated hits can't amplify into unbounded Firestore reads.
 # The data only moves once per poll cycle (~5 min), so a short TTL loses nothing.
@@ -439,8 +444,19 @@ async def create_subscription(
     _rate_limit(_SUBSCRIBE_LIMIT, request)
     # Cap watched areas per device so runaway/junk creation can't bloat Firestore
     # and slow the poller (which loads every subscription each cycle).
-    if len(deps.subs.list_for_device(body.token)) >= MAX_SUBS_PER_TOKEN:
+    existing = deps.subs.list_for_device(body.token)
+    if len(existing) >= MAX_SUBS_PER_TOKEN:
         raise HTTPException(status_code=429, detail="This device is watching too many areas.")
+    if not existing:
+        # A device's first area: check the token with FCM (a dry run, nothing is
+        # delivered) so made-up tokens never reach Firestore or the poller.
+        if not _NEW_DEVICE_LIMIT.allow("all"):
+            raise HTTPException(
+                status_code=429, detail="Too many new devices right now. Try again later."
+            )
+        validate = getattr(getattr(deps, "sender", None), "validate", None)
+        if validate is not None and not await validate(body.token):
+            raise HTTPException(status_code=422, detail="This device can't receive notifications.")
     data = body.model_dump()
     # A ZIP-only subscription matches by centroid + area-derived radius, the
     # same way an address subscription matches by its point.
