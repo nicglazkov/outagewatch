@@ -93,7 +93,7 @@ jobs:
           import re, sys
           p = "iosApp.xcodeproj/project.pbxproj"
           s = open(p).read()
-          blocks = re.findall(r"isa = XCBuildConfiguration;.*?name = Release;", s, re.S)
+          blocks = re.findall(r"isa = XCBuildConfiguration;(?:(?!isa = XCBuildConfiguration;).)*?name = Release;", s, re.S)
           app = [b for b in blocks if "CODE_SIGN_ENTITLEMENTS" in b]
           assert len(app) == 1, len(app)
           b = app[0]
