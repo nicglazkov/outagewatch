@@ -3,14 +3,20 @@
 # TestFlight builds expire 90 days after upload; this uploads a fresh build
 # monthly, so the live build is never older than about a month. Build numbers
 # are managed by the export step (manageAppVersionAndBuildNumber picks the next
-# number from App Store Connect), signing is Apple cloud signing driven by an
-# Admin-role ASC API key, and the post-upload attach/submit runs against the
-# ASC API. macOS runners are free on public repos.
+# number from App Store Connect), signing is manual with a stored Apple
+# Distribution cert and App Store profile, and the upload plus the post-upload
+# attach/submit use an App Manager ASC API key. Cloud signing was dropped so the
+# key no longer needs the Admin role. macOS runners are free on public repos.
 #
 # Secrets (Settings > Secrets and variables > Actions):
-#   ASC_ADMIN_KEY_P8    base64 of the Admin-role .p8 (cloud signing needs Admin)
-#   ASC_ADMIN_KEY_ID    its 10-character key id
+#   ASC_UPLOAD_KEY_P8   base64 of the App Manager .p8
+#   ASC_UPLOAD_KEY_ID   its 10-character key id
 #   ASC_ISSUER_ID       the issuer id (same for all keys on the team)
+#   DIST_CERT_P12       base64 of the Apple Distribution cert + key (.p12)
+#   DIST_CERT_PASSWORD  the .p12 password
+#   APPSTORE_PROFILE    base64 of the App Store profile for
+#                       com.glazkov.outagewatch (push included). Cert and
+#                       profile both expire 2027-12-04.
 #   GOOGLE_SERVICE_INFO_PLIST  base64 of GoogleService-Info.plist (gitignored,
 #                              but push must be compiled into TestFlight builds)
 name: testflight
@@ -53,8 +59,50 @@ jobs:
         run: |
           echo "RUN_CUTOFF=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           echo "${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}" | base64 -d > iosApp/GoogleService-Info.plist
-          echo "${{ secrets.ASC_ADMIN_KEY_P8 }}" | base64 -d > "$RUNNER_TEMP/asc.p8"
+          echo "${{ secrets.ASC_UPLOAD_KEY_P8 }}" | base64 -d > "$RUNNER_TEMP/asc.p8"
           plutil -lint iosApp/GoogleService-Info.plist
+
+      - name: Install signing cert and profile
+        env:
+          DIST_CERT_P12: ${{ secrets.DIST_CERT_P12 }}
+          DIST_CERT_PASSWORD: ${{ secrets.DIST_CERT_PASSWORD }}
+          APPSTORE_PROFILE: ${{ secrets.APPSTORE_PROFILE }}
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPASS=$(openssl rand -hex 16)
+          echo "$DIST_CERT_P12" | base64 -d > "$RUNNER_TEMP/dist.p12"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$RUNNER_TEMP/dist.p12" -k "$KC" -P "$DIST_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/dist.p12"
+          echo "$APPSTORE_PROFILE" | base64 -d > "$RUNNER_TEMP/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          for d in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$d"; cp "$RUNNER_TEMP/profile.mobileprovision" "$d/$UUID.mobileprovision"
+          done
+          echo "PROFILE_UUID=$UUID" >> "$GITHUB_ENV"
+          security find-identity -v -p codesigning "$KC" | grep -c "Apple Distribution"
+          # Manual signing for the app target's Release config only, so the
+          # Firebase package targets are left alone. CI-only; the repo keeps
+          # Automatic for local builds.
+          python3 - "$UUID" <<'PY2'
+          import re, sys
+          p = "iosApp.xcodeproj/project.pbxproj"
+          s = open(p).read()
+          blocks = re.findall(r"isa = XCBuildConfiguration;.*?name = Release;", s, re.S)
+          app = [b for b in blocks if "CODE_SIGN_ENTITLEMENTS" in b]
+          assert len(app) == 1, len(app)
+          b = app[0]
+          n = (b.replace('CODE_SIGN_IDENTITY = "Apple Development";', 'CODE_SIGN_IDENTITY = "Apple Distribution";')
+                .replace("CODE_SIGN_STYLE = Automatic;", "CODE_SIGN_STYLE = Manual;")
+                .replace('PROVISIONING_PROFILE_SPECIFIER = "";', 'PROVISIONING_PROFILE_SPECIFIER = "%s";' % sys.argv[1]))
+          assert n.count("Manual") == 1 and sys.argv[1] in n and "Apple Distribution" in n
+          open(p, "w").write(s.replace(b, n))
+          PY2
 
       - name: Archive
         run: |
@@ -66,10 +114,6 @@ jobs:
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/OutageWatch.xcarchive" archive \
             DEVELOPMENT_TEAM=M7D6YHVDNK \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/asc.p8" \
-            -authenticationKeyID "${{ secrets.ASC_ADMIN_KEY_ID }}" \
-            -authenticationKeyIssuerID "${{ secrets.ASC_ISSUER_ID }}" \
             | tail -40
 
       - name: Export and upload
@@ -87,23 +131,37 @@ jobs:
           	<string>M7D6YHVDNK</string>
           	<key>manageAppVersionAndBuildNumber</key>
           	<true/>
+          	<key>signingStyle</key>
+          	<string>manual</string>
+          	<key>signingCertificate</key>
+          	<string>Apple Distribution</string>
+          	<key>provisioningProfiles</key>
+          	<dict>
+          		<key>com.glazkov.outagewatch</key>
+          		<string>PROFILE_UUID_HERE</string>
+          	</dict>
           </dict>
           </plist>
           EOF
+          sed -i '' "s/PROFILE_UUID_HERE/$PROFILE_UUID/" "$RUNNER_TEMP/exportOptions.plist"
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/OutageWatch.xcarchive" \
             -exportOptionsPlist "$RUNNER_TEMP/exportOptions.plist" \
             -exportPath "$RUNNER_TEMP/export" \
             -allowProvisioningUpdates \
             -authenticationKeyPath "$RUNNER_TEMP/asc.p8" \
-            -authenticationKeyID "${{ secrets.ASC_ADMIN_KEY_ID }}" \
+            -authenticationKeyID "${{ secrets.ASC_UPLOAD_KEY_ID }}" \
             -authenticationKeyIssuerID "${{ secrets.ASC_ISSUER_ID }}"
 
       - name: Attach to the Public group and submit
         working-directory: .
         env:
           RUN_CUTOFF: ${{ env.RUN_CUTOFF }}
-          ASC_KEY_ID: ${{ secrets.ASC_ADMIN_KEY_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_UPLOAD_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_PATH: ${{ runner.temp }}/asc.p8
         run: python3 .github/scripts/testflight_release.py
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
