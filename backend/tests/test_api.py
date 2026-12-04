@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from outagewatch.api import main as api_main
-from tests.fakes import FakeEtaHistory, FakeSlo, FakeStateStore, FakeSubs
+from tests.fakes import FakeEtaHistory, FakeSender, FakeSlo, FakeStateStore, FakeSubs
 from watcher.types import Item
 
 # A realistic-length FCM token (the API now rejects short/junk tokens).
@@ -26,7 +26,7 @@ def client():
     # Reset the module-level rate limiters so tests don't share buckets.
     for lim in (
         api_main._SUBSCRIBE_LIMIT, api_main._EXPLAIN_LIMIT, api_main._GEOCODE_LIMIT,
-        api_main._READ_LIMIT, api_main._DELETE_LIMIT,
+        api_main._READ_LIMIT, api_main._DELETE_LIMIT, api_main._NEW_DEVICE_LIMIT,
     ):
         lim._hits.clear()
     api_main._slo_cache = None  # don't leak a cached summary across tests
@@ -343,3 +343,42 @@ def test_zip_lookup_is_rate_limited(client):
     c, _ = client
     codes = {c.get("/v1/zips/95404").status_code for _ in range(api_main._READ_LIMIT.max + 5)}
     assert 429 in codes
+
+
+def _sub(token, zip_code="95401"):
+    return {"token": token, "zip_code": zip_code}
+
+
+def test_a_dead_token_cannot_subscribe(client):
+    c, deps = client
+    deps.sender = FakeSender(dead_tokens={TOKEN})
+    resp = c.post("/v1/subscriptions", json=_sub(TOKEN, "95401"))
+    assert resp.status_code == 422
+    assert deps.subs.list_for_device(TOKEN) == []
+
+
+def test_only_a_devices_first_area_is_checked(client):
+    c, deps = client
+    checked = []
+
+    class Sender:
+        async def validate(self, token):
+            checked.append(token)
+            return True
+
+    deps.sender = Sender()
+    assert c.post("/v1/subscriptions", json=_sub(TOKEN, "95401")).status_code == 201
+    assert c.post("/v1/subscriptions", json=_sub(TOKEN, "95404")).status_code == 201
+    assert checked == [TOKEN]
+
+
+def test_new_devices_are_capped(client, monkeypatch):
+    c, deps = client
+    from outagewatch.ratelimit import RateLimiter
+
+    one_an_hour = RateLimiter(max_requests=1, window_seconds=3600)
+    monkeypatch.setattr(api_main, "_NEW_DEVICE_LIMIT", one_an_hour)
+    assert c.post("/v1/subscriptions", json=_sub("a" * 152)).status_code == 201
+    assert c.post("/v1/subscriptions", json=_sub("b" * 152)).status_code == 429
+    # A device that already has an area can still add one.
+    assert c.post("/v1/subscriptions", json=_sub("a" * 152, "95404")).status_code == 201
