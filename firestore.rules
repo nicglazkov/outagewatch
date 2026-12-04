@@ -1,0 +1,19 @@
+rules_version = '2';
+
+// OutageWatch keeps push subscriptions here, and only the backend
+// (store.py and explain.py, through the server SDK on the Cloud Run
+// service account) reads or writes them. The server SDK skips these rules,
+// so locking out every client costs the apps nothing. Anyone holding the
+// Firebase config shipped in the apps gets no direct access.
+//
+// The project had no rules release when this was added (Dec 2026), which
+// leaves clients denied by default. This file makes that explicit and
+// keeps it that way if someone enables rules from the console later.
+// Deploy: firebase deploy --only firestore:rules --project outagewatch
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
