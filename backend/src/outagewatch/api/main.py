@@ -107,7 +107,25 @@ app = FastAPI(
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    # Cloud Run terminates TLS, so Starlette sees http and its trailing-slash
+    # redirect would send clients to http://. No redirect, just a 404.
+    redirect_slashes=False,
 )
+
+# The widget is meant to be embedded on other sites, so it's the one page
+# that can be framed.
+_FRAMEABLE = ("/widget", "/static/widget")
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if not request.url.path.startswith(_FRAMEABLE):
+        response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 class Deps:
