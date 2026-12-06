@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from outagewatch.api import main as api_main
-from tests.fakes import FakeEtaHistory, FakeSender, FakeSlo, FakeStateStore, FakeSubs
+from tests.fakes import FakeEtaHistory, FakeSlo, FakeStateStore, FakeSubs
 from watcher.types import Item
 
 # A realistic-length FCM token (the API now rejects short/junk tokens).
@@ -349,27 +349,23 @@ def _sub(token, zip_code="95401"):
     return {"token": token, "zip_code": zip_code}
 
 
-def test_a_dead_token_cannot_subscribe(client):
+def test_a_devices_first_area_waits_for_the_poller(client):
+    """The API has no FCM rights, so it stores a new device's first area as
+    unverified for the poller to check, and never calls FCM itself."""
     c, deps = client
-    deps.sender = FakeSender(dead_tokens={TOKEN})
-    resp = c.post("/v1/subscriptions", json=_sub(TOKEN, "95401"))
-    assert resp.status_code == 422
-    assert deps.subs.list_for_device(TOKEN) == []
-
-
-def test_only_a_devices_first_area_is_checked(client):
-    c, deps = client
-    checked = []
+    called = []
 
     class Sender:
         async def validate(self, token):
-            checked.append(token)
+            called.append(token)
             return True
 
     deps.sender = Sender()
     assert c.post("/v1/subscriptions", json=_sub(TOKEN, "95401")).status_code == 201
     assert c.post("/v1/subscriptions", json=_sub(TOKEN, "95404")).status_code == 201
-    assert checked == [TOKEN]
+    assert called == []
+    flags = sorted(s.verified for s in deps.subs.list_for_device(TOKEN))
+    assert flags == [False, True]
 
 
 def test_new_devices_are_capped(client, monkeypatch):
