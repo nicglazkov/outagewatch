@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from outagewatch.api import main as api_main
-from tests.fakes import FakeEtaHistory, FakeSender, FakeSlo, FakeStateStore, FakeSubs
+from tests.fakes import FakeEtaHistory, FakeSlo, FakeStateStore, FakeSubs
 from watcher.types import Item
 
 # A realistic-length FCM token (the API now rejects short/junk tokens).
