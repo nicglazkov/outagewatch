@@ -184,6 +184,44 @@ async def prune_stale_subscriptions(
     return outcome
 
 
+class UnverifiedSource(Protocol):
+    def list_unverified(self, limit: int) -> list[StoredSubscription]: ...
+    def mark_verified(self, token: str) -> None: ...
+    def delete_by_token(self, token: str) -> int: ...
+
+
+@dataclass
+class VerifyOutcome:
+    checked: int = 0
+    dropped: int = 0
+
+
+async def verify_new_devices(
+    subs: UnverifiedSource,
+    validate: Callable[[str], Awaitable[bool]],
+    *,
+    limit: int = 200,
+) -> VerifyOutcome:
+    """Check the FCM token of each device that subscribed since the last cycle.
+
+    The public API runs without FCM rights, so it stores a device's first area
+    as unverified and this runs on the poller, which has them. A dry-run send
+    that FCM rejects deletes every area for that token; any other answer marks
+    the device verified. A transient FCM error counts as valid (see
+    FcmSender.validate), and the daily prune sweep catches those later.
+    """
+    tokens = {sub.token for sub in subs.list_unverified(limit)}
+    outcome = VerifyOutcome(checked=len(tokens))
+    for token in tokens:
+        if await validate(token):
+            subs.mark_verified(token)
+        else:
+            outcome.dropped += subs.delete_by_token(token)
+    if outcome.dropped:
+        logger.info("dropped %d subscription(s) with a bad token", outcome.dropped)
+    return outcome
+
+
 def _alert_data(alert, payload: dict[str, Any]) -> dict[str, str]:
     return {
         "outage_id": alert.outage_id,

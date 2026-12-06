@@ -63,6 +63,14 @@ class FakeSubs:
     def list_for_device(self, token: str) -> list[StoredSubscription]:
         return [s for s in self.subs.values() if s.token == token]
 
+    def list_unverified(self, limit: int) -> list[StoredSubscription]:
+        return [s for s in self.subs.values() if not s.verified][:limit]
+
+    def mark_verified(self, token: str) -> None:
+        for s in self.subs.values():
+            if s.token == token:
+                s.verified = True
+
 
 class FakeSender:
     def __init__(self, dead_tokens: set[str] | None = None):

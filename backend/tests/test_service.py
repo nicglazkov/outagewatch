@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from outagewatch.service import poll_once, prune_stale_subscriptions
+from outagewatch.service import poll_once, prune_stale_subscriptions, verify_new_devices
 from outagewatch.store import StoredSubscription
 from tests.fakes import FakeEtaHistory, FakeFeed, FakeSender, FakeSlo, FakeStateStore, FakeSubs
 from watcher.types import Item
@@ -197,3 +197,33 @@ async def test_zip_only_subscriber_matches_via_resolved_point(world):
     await _run(FakeFeed({}, version="v1"), world)
     outcome = await _run(FakeFeed({"o1": _outage()}, version="v2"), world)
     assert outcome.pushes_sent == 1
+
+
+@pytest.mark.asyncio
+async def test_new_devices_are_checked_by_the_poller():
+    """Unverified devices get one dry run per token: a rejected token loses
+    every area, a good one is marked verified, verified devices are skipped."""
+    junk_first = _sub(sub_id="a", token="junk-token-xyz")
+    junk_first.verified = False
+    junk_second = _sub(sub_id="b", token="junk-token-xyz")
+    good_first = _sub(sub_id="c", token="good-1")
+    good_first.verified = False
+    old = _sub(sub_id="d", token="old-1")
+    subs = FakeSubs([junk_first, junk_second, good_first, old])
+    checked = []
+
+    async def validate(token: str) -> bool:
+        checked.append(token)
+        return token != "junk-token-xyz"
+
+    out = await verify_new_devices(subs, validate)
+    assert sorted(checked) == ["good-1", "junk-token-xyz"]
+    assert out.checked == 2
+    assert out.dropped == 2
+    assert {s.id for s in subs.list_all()} == {"c", "d"}
+    assert all(s.verified for s in subs.list_all())
+
+    # Nothing left to check on the next cycle.
+    checked.clear()
+    out2 = await verify_new_devices(subs, validate)
+    assert checked == [] and out2.checked == 0

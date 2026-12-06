@@ -97,6 +97,10 @@ class StoredSubscription:
     psps_warnings: bool = True
     precise: bool = False  # an exact address: alert only inside the outage footprint
     created_at: str | None = None
+    # False until the poller has checked the device's FCM token. The public API
+    # has no FCM rights, so it can't check tokens itself. Old docs have no field
+    # and load as True.
+    verified: bool = True
 
     def to_matcher(self) -> Subscription:
         return Subscription(
@@ -143,6 +147,20 @@ class FirestoreSubscriptionStore:
     def list_for_device(self, token: str) -> list[StoredSubscription]:
         docs = self._db.collection(self.COLLECTION).where("token", "==", token).stream()
         return [StoredSubscription(**doc.to_dict()) for doc in docs]
+
+    def list_unverified(self, limit: int) -> list[StoredSubscription]:
+        docs = (
+            self._db.collection(self.COLLECTION)
+            .where("verified", "==", False)
+            .limit(limit)
+            .stream()
+        )
+        return [StoredSubscription(**doc.to_dict()) for doc in docs]
+
+    def mark_verified(self, token: str) -> None:
+        docs = self._db.collection(self.COLLECTION).where("token", "==", token).stream()
+        for doc in docs:
+            doc.reference.update({"verified": True})
 
 
 class FirestoreEtaHistory:

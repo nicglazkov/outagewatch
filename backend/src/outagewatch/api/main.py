@@ -447,16 +447,10 @@ async def create_subscription(
     existing = deps.subs.list_for_device(body.token)
     if len(existing) >= MAX_SUBS_PER_TOKEN:
         raise HTTPException(status_code=429, detail="This device is watching too many areas.")
-    if not existing:
-        # A device's first area: check the token with FCM (a dry run, nothing is
-        # delivered) so made-up tokens never reach Firestore or the poller.
-        if not _NEW_DEVICE_LIMIT.allow("all"):
-            raise HTTPException(
-                status_code=429, detail="Too many new devices right now. Try again later."
-            )
-        validate = getattr(getattr(deps, "sender", None), "validate", None)
-        if validate is not None and not await validate(body.token):
-            raise HTTPException(status_code=422, detail="This device can't receive notifications.")
+    if not existing and not _NEW_DEVICE_LIMIT.allow("all"):
+        raise HTTPException(
+            status_code=429, detail="Too many new devices right now. Try again later."
+        )
     data = body.model_dump()
     # A ZIP-only subscription matches by centroid + area-derived radius, the
     # same way an address subscription matches by its point.
@@ -467,7 +461,10 @@ async def create_subscription(
         data["lat"], data["lon"] = area.lat, area.lon
         data["radius_km"] = max(data["radius_km"], area.radius_km)
         data["precise"] = False  # a ZIP centroid is an area, never an exact point
-    sub = StoredSubscription(id=uuid.uuid4().hex, **data)
+    # A device's first area waits for the poller to check its FCM token (a dry
+    # run, nothing is delivered) on the next cycle. This service has no FCM
+    # rights by design, so it can't run that check itself.
+    sub = StoredSubscription(id=uuid.uuid4().hex, verified=bool(existing), **data)
     deps.subs.upsert(sub)
     return {"id": sub.id}
 
@@ -562,7 +559,7 @@ async def internal_poll(deps: Deps = Depends(get_deps)) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="not found")
     from dataclasses import asdict
 
-    from outagewatch.service import poll_once, prune_stale_subscriptions
+    from outagewatch.service import poll_once, prune_stale_subscriptions, verify_new_devices
 
     outcome = await poll_once(
         feed=deps.feed,
@@ -573,6 +570,13 @@ async def internal_poll(deps: Deps = Depends(get_deps)) -> dict[str, Any]:
         slo=deps.slo,
     )
     result = asdict(outcome)
+
+    # Check the tokens of devices that subscribed since the last cycle. Non-fatal.
+    try:
+        verified = await verify_new_devices(deps.subs, deps.sender.validate)
+        result["verify"] = asdict(verified)
+    except Exception:
+        logging.getLogger(__name__).exception("new device check failed (non-fatal)")
 
     # Opportunistic once-a-day sweep of junk subscriptions. Non-fatal: a failure
     # here must never fail the poll itself.
