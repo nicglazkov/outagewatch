@@ -378,3 +378,25 @@ def test_new_devices_are_capped(client, monkeypatch):
     assert c.post("/v1/subscriptions", json=_sub("b" * 152)).status_code == 429
     # A device that already has an area can still add one.
     assert c.post("/v1/subscriptions", json=_sub("a" * 152, "95404")).status_code == 201
+
+
+def test_trailing_slash_is_a_404_not_a_redirect_to_http(client):
+    # Behind Cloud Run the app sees http, so a slash redirect would downgrade.
+    c, _ = client
+    r = c.get("/v1/statewide/", follow_redirects=False)
+    assert r.status_code == 404
+    assert "location" not in r.headers
+
+
+def test_security_headers_on_api_and_pages(client):
+    c, deps = client
+    deps.state.snapshot = {}
+    for path in ("/v1/statewide", "/", "/statewide"):
+        h = c.get(path).headers
+        assert h["strict-transport-security"].startswith("max-age="), path
+        assert h["x-content-type-options"] == "nosniff", path
+        assert h["x-frame-options"] == "DENY", path
+    # The widget is meant to be embedded, so it stays frameable.
+    h = c.get("/widget").headers
+    assert "x-frame-options" not in h
+    assert h["x-content-type-options"] == "nosniff"
